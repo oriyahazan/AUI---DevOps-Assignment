@@ -45,17 +45,60 @@ python -m pytest -q
 
 Tests exercise all endpoints, JSON round trips, and invalid JSON rejection.
 
+## Docker
+
+Build the image from the project root:
+
+```bash
+docker build -t aui-devops:local .
+docker run --rm --name aui-devops-local \
+  --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  -p 127.0.0.1:8000:8000 aui-devops:local
+```
+
+Use the endpoint examples above to test it, then stop it with Ctrl+C.
+The HTTP binding is restricted to local development on loopback. Deployment
+must provide HTTPS through a later ingress/TLS configuration before public access.
+
+The image runs Uvicorn without reload as UID/GID 10001, keeps application code
+root-owned, and installs only `requirements-runtime.txt`. The existing
+`requirements.txt` includes those runtime dependencies plus test dependencies.
+The build context allows only the Dockerfile, runtime requirements, and application
+Python files, excluding credentials, Git history, tests, and local environments.
+A Docker health check calls `/healthcheck`; Kubernetes probes will be configured
+separately in the deployment manifests.
+
+`/app/injected` is reserved for the later file-injection pipeline. With a read-only
+root filesystem it will require a writable volume mounted there. Injected Pod files
+are ephemeral; production alternatives include ConfigMaps, Secrets, and persistent
+volumes according to the data's sensitivity and lifetime.
+
+Reproducibility limitation: direct dependencies are pinned, but transitive packages
+and the `python:3.12-slim` base tag can change. Lock dependencies and pin a reviewed
+base-image digest before final submission, with a process for security updates.
+
 ## Requirements checklist
 
 - [x] Welcome, healthcheck, version, and echo endpoints
 - [x] Automated endpoint tests
 - [x] Dependency file and local setup instructions
-- [ ] Docker, Kubernetes, Terraform, and Jenkins (future work)
+- [x] Dockerfile, restricted build context, and local container verification
+- [ ] Kubernetes, Terraform, and Jenkins
+- [ ] HTTPS deployment and submission evidence
 
-This stage implements the application and tests only, without a database or
-authentication. Infrastructure configuration is deferred to later stages.
+## Decisions and progress
 
-Verification status: dependency installation was blocked by package-server DNS
-resolution in the implementation environment. The pytest command was attempted
-but could not start because pytest was unavailable. Run the setup and test
-commands above in an environment with package access to verify the endpoints.
+- Provider: AWS, confirmed by the user; use the existing FastAPI application.
+- Cost approach: implement and validate locally before provisioning cloud resources.
+- Docker stage: application source unchanged; runtime and test requirements separated.
+- Cloud provisioning remains deferred. Every Terraform apply needs separate explicit
+  approval, including the exact command and reviewed plan. Kubernetes mutations and
+  Helm installation/upgrade also require approval under `AGENTS.md`.
+
+Verification on 2026-11-03: the Docker image built successfully; existing endpoint
+tests passed (11 tests, one dependency deprecation warning). Tests required execution
+outside the sandbox after the sandboxed run stalled.
+The temporary container smoke test also passed for all four endpoints while running
+as UID 10001 with a read-only filesystem, all capabilities dropped, and privilege
+escalation disabled. It confirmed pytest was absent from the runtime image and
+removed the temporary container on exit. `git diff --check` passed.
