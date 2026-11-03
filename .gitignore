@@ -10,3 +10,7 @@ __pycache__/
 .terraform/
 *.tfvars
 *.tfplan
+*.tfplan.*
+crash.log
+crash.*.log
+*.tfvars.json

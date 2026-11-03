@@ -1,0 +1,8 @@
+aws_region     = "il-central-1"
+aws_account_id = "REPLACE_WITH_12_DIGIT_ACCOUNT_ID"
+# Choose a supported exact release from https://github.com/k3s-io/k3s/releases
+k3s_version = "v1.37.1+k3s1"
+# Discovered in il-central-1 during validation; review again before apply.
+# ami_id = "ami-0d90db2309bc7836b"
+# app_hostname     = "app.your-domain.com"
+# jenkins_hostname = "jenkins.your-domain.com"

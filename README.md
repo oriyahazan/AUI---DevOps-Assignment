@@ -95,6 +95,11 @@ base-image digest before final submission, with a process for security updates.
   approval, including the exact command and reviewed plan. Kubernetes mutations and
   Helm installation/upgrade also require approval under `AGENTS.md`.
 
+- Infrastructure design confirmed: single EC2 K3s node in `il-central-1`.
+  Terraform configuration, deployment instructions, DNS/TLS prerequisites, costs,
+  and the remaining checklist are in [infrastructure/terraform](infrastructure/terraform/README.md).
+  DNS and Let's Encrypt installation remain deferred until a domain is available.
+
 Verification on 2026-11-03: the Docker image built successfully; existing endpoint
 tests passed (11 tests, one dependency deprecation warning). Tests required execution
 outside the sandbox after the sandboxed run stalled.

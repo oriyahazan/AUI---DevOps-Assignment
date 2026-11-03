@@ -1,0 +1,64 @@
+#!/bin/bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y ca-certificates curl
+modprobe overlay
+modprobe br_netfilter
+cat > /etc/modules-load.d/k3s.conf <<'MODULES'
+overlay
+br_netfilter
+MODULES
+cat > /etc/sysctl.d/90-k3s.conf <<'SYSCTL'
+net.ipv4.ip_forward = 1
+net.bridge.bridge-nf-call-iptables = 1
+SYSCTL
+sysctl --system
+
+# Canonical Ubuntu server AMIs include the SSM Agent snap. Ensure it is running.
+snap start amazon-ssm-agent
+
+install -d -m 0700 /etc/rancher/k3s
+cat > /etc/rancher/k3s/config.yaml <<'CONFIG'
+write-kubeconfig-mode: "0600"
+secrets-encryption: true
+cluster-cidr: "10.52.0.0/16"
+service-cidr: "10.53.0.0/16"
+disable:
+  - traefik
+CONFIG
+
+# Download the exact release binary and verify its published release checksum.
+# No remote installation script is piped into a shell.
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+cd "$work_dir"
+release_url='https://github.com/k3s-io/k3s/releases/download/${k3s_version}'
+curl --fail --location --retry 5 "$release_url/k3s" -o k3s
+curl --fail --location --retry 5 "$release_url/sha256sum-amd64.txt" -o checksums
+awk '$2 == "k3s" {print}' checksums > k3s.sha256
+test -s k3s.sha256
+sha256sum --check k3s.sha256
+install -m 0755 k3s /usr/local/bin/k3s
+
+cat > /etc/systemd/system/k3s.service <<'UNIT'
+[Unit]
+Description=K3s Kubernetes
+Wants=network-online.target
+After=network-online.target
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/k3s server
+Restart=always
+RestartSec=5
+KillMode=process
+Delegate=yes
+LimitNOFILE=1048576
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now k3s
