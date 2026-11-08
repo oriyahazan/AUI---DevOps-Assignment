@@ -1,0 +1,25 @@
+# Helm values, not a Kubernetes manifest. Validated with chart 42.3.0.
+api:
+  dashboard: false
+ingressClass:
+  name: traefik
+  isDefaultClass: false
+providers:
+  kubernetesCRD:
+    enabled: false
+  kubernetesIngress:
+    enabled: true
+    namespaces: [devops]
+    # No public address to publish for the local ClusterIP/port-forward setup.
+    publishedService:
+      enabled: false
+ports:
+  web:
+    expose:
+      default: false
+  websecure:
+    expose:
+      default: true
+service:
+  spec:
+    type: ClusterIP

@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: aui-devops
+  namespace: devops
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: aui-devops
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
