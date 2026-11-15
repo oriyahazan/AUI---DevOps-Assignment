@@ -8,6 +8,7 @@ WORKDIR /app
 
 COPY requirements-runtime.txt ./
 RUN python -m pip install --no-cache-dir -r requirements-runtime.txt \
+    && chmod -R a+rX /usr/local/lib/python*/site-packages \
     && groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app \
     && mkdir /app/injected \
