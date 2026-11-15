@@ -1,0 +1,147 @@
+// Pipeline 1. Job SCM: this repository, branch */main, script path jenkins/Jenkinsfile.
+// Protect main: require PRs, forbid direct pushes and protection bypasses.
+// Local Minikube uses outbound SCM polling; no public webhook endpoint is needed.
+// A GitHub push webhook can replace polling after HTTPS access and the GitHub plugin
+// are configured. Neither trigger may run this credentialed job on PR branches.
+// Before execution: set the private Docker Hub repository below and provision the
+// referenced credentials, namespace-limited deployment RBAC, and imagePullSecret.
+// Deployment RBAC: get/list/watch/patch apps/deployments named aui-devops in devops.
+// The kubeconfig must reach the in-cluster API with trusted CA data; the private
+// dockerhub-pull Secret must already exist in devops with read-only registry access.
+pipeline {
+    agent none
+
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        timeout(time: 20, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    triggers {
+        pollSCM('H/2 * * * *')
+    }
+
+    environment {
+        // Configuration placeholder, not a credential. Replace before running.
+        DOCKERHUB_REPOSITORY = 'oriyaHazan/aui-devops'
+        IMAGE_PULL_SECRET = 'dockerhub-pull'
+        KUBECTL_VERSION = 'v1.35.1'
+        // Official linux/amd64 checksum; matches the current Minikube architecture.
+        KUBECTL_SHA256 = '36e2f4ac66259232341dd7866952d64a958846470f6a9a6a813b9117bd965207'
+    }
+
+    stages {
+        stage('Build and push') {
+            agent {
+                kubernetes {
+                    cloud 'minikube-agents'
+                    inheritFrom 'kaniko'
+                    defaultContainer 'jnlp'
+                }
+            }
+            stages {
+                stage('Checkout main') {
+                    steps {
+                        script {
+                            if (!(env.DOCKERHUB_REPOSITORY ==~ /[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*/)) {
+                                error('Set DOCKERHUB_REPOSITORY to the approved private namespace/repository.')
+                            }
+                        }
+                        // Reuses the Pipeline-from-SCM job's GitHub read credential.
+                        checkout scm
+                        sh '''
+                            set -eu
+                            test "$(git rev-parse HEAD)" = "$(git rev-parse refs/remotes/origin/main)"
+                        '''
+                        script {
+                            def commit = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                            if (!(commit ==~ /[a-f0-9]{40}/)) {
+                                error('Unexpected Git commit SHA.')
+                            }
+                            env.IMAGE_TAG = "${commit}-${env.BUILD_NUMBER}"
+                        }
+                    }
+                }
+
+                stage('Kaniko build and push') {
+                    steps {
+                        container('kaniko') {
+                            withCredentials([usernamePassword(
+                                credentialsId: 'dockerhub-push',
+                                usernameVariable: 'DOCKERHUB_USER',
+                                passwordVariable: 'DOCKERHUB_TOKEN'
+                            )]) {
+                                sh '''#!/busybox/sh
+set -eu
+set +x
+umask 077
+# DOCKER_CONFIG is the template's memory-backed /kaniko/.docker volume.
+trap '/busybox/rm -f "$DOCKER_CONFIG/config.json"' EXIT
+printf '%s' "$DOCKERHUB_TOKEN" |
+    /kaniko/executor login index.docker.io --username "$DOCKERHUB_USER" --password-stdin
+/kaniko/executor \
+    --context="dir://$WORKSPACE" \
+    --dockerfile="$WORKSPACE/Dockerfile" \
+    --destination="docker.io/$DOCKERHUB_REPOSITORY:$IMAGE_TAG" \
+    --cache=false \
+    --no-push-cache \
+    --digest-file="$WORKSPACE/image-digest.txt"
+# The next stage's non-root inbound agent must be able to read this public digest.
+/busybox/chmod 644 "$WORKSPACE/image-digest.txt"
+'''
+                            }
+                        }
+                        script {
+                            def digest = readFile('image-digest.txt').trim()
+                            if (!(digest ==~ /sha256:[a-f0-9]{64}/)) {
+                                error('Kaniko did not produce a valid image digest.')
+                            }
+                            env.IMAGE_REF = "docker.io/${env.DOCKERHUB_REPOSITORY}@${digest}"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Deploy and verify rollout') {
+            // A separate Kubernetes agent allocation gives deployment credentials
+            // a fresh Pod/workspace where application build commands never ran.
+            agent {
+                kubernetes {
+                    cloud 'minikube-agents'
+                    inheritFrom 'kaniko'
+                    defaultContainer 'jnlp'
+                }
+            }
+            steps {
+                sh '''
+                    set -eu
+                    mkdir -p .tools
+                    curl --fail --silent --show-error --location \
+                        "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl" \
+                        --output .tools/kubectl
+                    printf '%s  %s\n' "$KUBECTL_SHA256" '.tools/kubectl' | sha256sum -c -
+                    chmod 700 .tools/kubectl
+                '''
+                // Trusted, namespace-limited kubeconfig with verified API TLS.
+                // Use a short-lived deployment identity; never an administrator kubeconfig.
+                withCredentials([file(credentialsId: 'devops-kubeconfig', variable: 'KUBECONFIG')]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        cat > .tools/image-patch.json <<EOF_PATCH
+{"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"$IMAGE_PULL_SECRET"}],"containers":[{"name":"app","image":"$IMAGE_REF","imagePullPolicy":"IfNotPresent"}]}}}}
+EOF_PATCH
+                        .tools/kubectl --namespace=devops --request-timeout=30s \
+                            patch deployment/aui-devops --type=strategic \
+                            --patch-file=.tools/image-patch.json
+                        .tools/kubectl --namespace=devops \
+                            rollout status deployment/aui-devops --timeout=180s
+                    '''
+                }
+                echo "Rollout succeeded: ${env.IMAGE_REF}"
+            }
+        }
+    }
+}
