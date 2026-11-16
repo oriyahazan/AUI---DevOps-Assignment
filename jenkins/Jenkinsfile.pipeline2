@@ -1,0 +1,113 @@
+// Pipeline 2. Pipeline-from-SCM script path: jenkins/Jenkinsfile.pipeline2.
+// Run only from trusted code with authorized operators; this job changes replicas
+// and optionally the image of the existing devops/aui-devops Deployment.
+// Reuses the minikube-agents/kaniko template and namespace-limited
+// devops-kubeconfig credential (get/list/watch/patch on this Deployment).
+// The private dockerhub-pull Secret and its Deployment reference must already exist
+// when selecting a Docker Hub tag. Refresh the short-lived kubeconfig before use.
+// disableConcurrentBuilds serializes this job only; coordinate with Pipeline 1.
+pipeline {
+    agent {
+        kubernetes {
+            cloud 'minikube-agents'
+            inheritFrom 'kaniko'
+            defaultContainer 'jnlp'
+        }
+    }
+
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        timeout(time: 10, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    parameters {
+        string(name: 'REPLICAS', defaultValue: '3', description: 'Desired replica count (non-negative integer; 0 scales down all Pods).')
+        string(name: 'IMAGE_TAG', defaultValue: '', description: 'Optional existing oriyahazan/aui-devops Docker Hub tag; blank preserves the current image.')
+    }
+
+    environment {
+        DOCKERHUB_REPOSITORY = 'oriyahazan/aui-devops'
+        // Same pinned linux/amd64 kubectl and checksum as Pipeline 1.
+        KUBECTL_VERSION = 'v1.35.1'
+        KUBECTL_SHA256 = '36e2f4ac66259232341dd7866952d64a958846470f6a9a6a813b9117bd965207'
+    }
+
+    stages {
+        stage('Validate parameters') {
+            steps {
+                script {
+                    def replicas = params.REPLICAS ?: ''
+                    def tag = params.IMAGE_TAG ?: ''
+                    // Kubernetes replicas is int32; reject signs, whitespace,
+                    // leading zeroes, fractions, and values outside its range.
+                    if (!(replicas ==~ /0|[1-9][0-9]{0,9}/)) {
+                        error('REPLICAS must be a non-negative integer without leading zeroes.')
+                    }
+                    if (replicas.toLong() > 2147483647L) {
+                        error('REPLICAS must not exceed 2147483647 (Kubernetes int32 limit).')
+                    }
+                    if (tag != '' && !(tag ==~ /[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}/)) {
+                        error('IMAGE_TAG must be blank or a valid Docker tag of 1–128 ASCII characters.')
+                    }
+                    env.VALIDATED_REPLICAS = replicas
+                    env.VALIDATED_IMAGE = tag == '' ? '' : "docker.io/${env.DOCKERHUB_REPOSITORY}:${tag}"
+                }
+            }
+        }
+
+        stage('Prepare kubectl') {
+            steps {
+                sh '''
+                    set -eu
+                    mkdir -p .tools
+                    curl --fail --silent --show-error --location \
+                        "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl" \
+                        --output .tools/kubectl
+                    printf '%s  %s\n' "$KUBECTL_SHA256" '.tools/kubectl' | sha256sum -c -
+                    chmod 700 .tools/kubectl
+                '''
+            }
+        }
+
+        stage('Update and verify Deployment') {
+            steps {
+                withCredentials([file(credentialsId: 'devops-kubeconfig', variable: 'KUBECONFIG')]) {
+                    // Only validated environment variables enter JSON. No user
+                    // input is interpolated into shell source or command names.
+                    sh '''
+                        set -eu
+                        set +x
+                        umask 077
+                        if [ -n "$VALIDATED_IMAGE" ]; then
+                            printf '{"spec":{"replicas":%s,"template":{"spec":{"containers":[{"name":"app","image":"%s","imagePullPolicy":"IfNotPresent"}]}}}}\n' \
+                                "$VALIDATED_REPLICAS" "$VALIDATED_IMAGE" > .tools/deployment-patch.json
+                        else
+                            printf '{"spec":{"replicas":%s}}\n' \
+                                "$VALIDATED_REPLICAS" > .tools/deployment-patch.json
+                        fi
+                        .tools/kubectl --namespace=devops --request-timeout=30s \
+                            patch deployment/aui-devops --type=strategic \
+                            --patch-file=.tools/deployment-patch.json
+                        .tools/kubectl --namespace=devops \
+                            rollout status deployment/aui-devops --timeout=180s
+                        # Read both fields from the same Deployment snapshot.
+                        final_state=$(.tools/kubectl --namespace=devops --request-timeout=30s \
+                            get deployment/aui-devops \
+                            -o 'jsonpath={.spec.replicas}{" "}{.spec.template.spec.containers[?(@.name=="app")].image}')
+                        final_replicas=${final_state%% *}
+                        final_image=${final_state#* }
+                        test "$final_replicas" = "$VALIDATED_REPLICAS"
+                        test -n "$final_image"
+                        if [ -n "$VALIDATED_IMAGE" ]; then
+                            test "$final_image" = "$VALIDATED_IMAGE"
+                        fi
+                        printf 'Rollout succeeded. Final replicas: %s; app image: %s\n' \
+                            "$final_replicas" "$final_image"
+                    '''
+                }
+            }
+        }
+    }
+}
