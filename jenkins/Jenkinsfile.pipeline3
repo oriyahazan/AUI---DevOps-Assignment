@@ -1,0 +1,122 @@
+// Trusted operators only. FILE_CONTENT is non-secret Jenkins build metadata.
+// Coordinate executions with Pipelines 1 and 2; serialization is per job.
+pipeline {
+    agent {
+        kubernetes {
+            cloud 'minikube-agents'
+            inheritFrom 'kaniko'
+            defaultContainer 'jnlp'
+        }
+    }
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        timeout(time: 10, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+    parameters {
+        text(name: 'FILE_CONTENT', defaultValue: '', description: 'Non-secret UTF-8 content for /app/injected/user-content.txt. Never submit secrets. Maximum 64 KiB.')
+    }
+    environment {
+        KUBECTL_VERSION = 'v1.35.1'
+        KUBECTL_SHA256 = '36e2f4ac66259232341dd7866952d64a958846470f6a9a6a813b9117bd965207'
+    }
+    stages {
+        stage('Prepare kubectl') {
+            steps {
+                sh '''
+                    set -eu
+                    mkdir -p .tools
+                    curl --fail --silent --show-error --location \
+                        "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl" \
+                        --output .tools/kubectl
+                    printf '%s  %s\n' "$KUBECTL_SHA256" '.tools/kubectl' | sha256sum -c -
+                    chmod 700 .tools/kubectl
+                '''
+            }
+        }
+
+        stage('Inject and verify') {
+            steps {
+                script {
+                    def content = params.FILE_CONTENT ?: ''
+                    if (content.indexOf('\u0000') >= 0 || content.getBytes('UTF-8').length > 65536) {
+                        error('Content must be NUL-free UTF-8 text of at most 64 KiB.')
+                    }
+                    env.INJECTION_TMP = sh(returnStdout: true, script: '''#!/bin/sh
+set -eu
+set +x
+umask 077
+mktemp -d "$WORKSPACE/.aui-injection.XXXXXXXXXXXX"
+''').trim()
+                    sh '''#!/bin/sh
+set -eu
+set +x
+umask 077
+: > "$INJECTION_TMP/user-content.txt"
+'''
+                    writeFile(file: "${env.INJECTION_TMP}/user-content.txt", text: content, encoding: 'UTF-8')
+                }
+                withCredentials([file(credentialsId: 'devops-kubeconfig', variable: 'KUBECONFIG')]) {
+                    sh '''#!/bin/sh
+set -eu
+set +x
+umask 077
+cleanup() {
+    rm -f "$INJECTION_TMP/user-content.txt" "$INJECTION_TMP/configmap.json" "$INJECTION_TMP/mount.json"
+    rmdir "$INJECTION_TMP"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+run_id=${INJECTION_TMP##*/}
+run_id=${run_id#.}
+# Capture API errors: validation responses can echo submitted content.
+fail() { printf '%s\n' 'Injection or verification failed; inspect cluster status without dumping content.' >&2; exit 1; }
+k() { .tools/kubectl --namespace=devops --request-timeout=30s "$@"; }
+replicas=$(k get deployment/aui-devops -o jsonpath='{.spec.replicas}')
+[ "$replicas" -gt 0 ] || fail
+k create configmap aui-devops-user-file --from-file=user-content.txt="$INJECTION_TMP/user-content.txt" --dry-run=client -o json > "$INJECTION_TMP/configmap.json" 2>/dev/null || fail
+# Create once, then patch only this named ConfigMap. No last-applied annotation.
+if k get configmap aui-devops-user-file -o name >/dev/null 2>&1; then
+    k patch configmap aui-devops-user-file --type=merge --patch-file="$INJECTION_TMP/configmap.json" >/dev/null 2>&1 || fail
+else
+    k create -f "$INJECTION_TMP/configmap.json" >/dev/null 2>&1 || fail
+fi
+cat > "$INJECTION_TMP/mount.json" <<EOF
+{"spec":{"template":{"metadata":{"labels":{"aui.devops/file-injection-run":"$run_id"}},"spec":{"volumes":[{"name":"user-file","configMap":{"name":"aui-devops-user-file","defaultMode":292,"items":[{"key":"user-content.txt","path":"user-content.txt"}]}}],"containers":[{"name":"app","volumeMounts":[{"name":"user-file","mountPath":"/app/injected","readOnly":true}]}]}}}}
+EOF
+k patch deployment/aui-devops --type=strategic --patch-file="$INJECTION_TMP/mount.json" >/dev/null 2>&1 || fail
+generation=$(k get deployment/aui-devops -o jsonpath='{.metadata.generation}' 2>/dev/null) || fail
+k rollout status deployment/aui-devops --timeout=180s >/dev/null 2>&1 || fail
+pods=$(k get pods -l "app.kubernetes.io/name=aui-devops,aui.devops/file-injection-run=$run_id" --field-selector=status.phase=Running -o jsonpath='{range .items[?(@.metadata.deletionTimestamp==null)]}{.metadata.name}{" "}{end}')
+[ -n "$pods" ] || fail
+count=0
+for pod in $pods; do
+    # Python is supplied by the application image. Compare bytes via stdin;
+    # neither expected content nor file contents appear in stdout or argv.
+    k exec -i "$pod" -c app -- python -c 'import pathlib,sys; sys.exit(0 if pathlib.Path("/app/injected/user-content.txt").read_bytes() == sys.stdin.buffer.read() else 1)' < "$INJECTION_TMP/user-content.txt" >/dev/null 2>&1 || fail
+    count=$((count + 1))
+done
+[ "$count" -eq "$replicas" ] || fail
+# Fail if another job changed the Deployment during rollout/verification.
+final_generation=$(k get deployment/aui-devops -o jsonpath='{.metadata.generation}' 2>/dev/null) || fail
+[ "$final_generation" = "$generation" ] || fail
+printf '%s\n' 'Rollout complete; file bytes verified in every application Pod.'
+'''
+                }
+            }
+            post {
+                always {
+                    sh '''#!/bin/sh
+set -eu
+set +x
+if [ -n "${INJECTION_TMP:-}" ] && [ -d "$INJECTION_TMP" ]; then
+    rm -f "$INJECTION_TMP/user-content.txt" "$INJECTION_TMP/configmap.json" "$INJECTION_TMP/mount.json"
+    rmdir "$INJECTION_TMP"
+fi
+'''
+                }
+            }
+        }
+    }
+}

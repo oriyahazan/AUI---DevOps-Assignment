@@ -1,0 +1,48 @@
+# Pipelines 1–3; devops namespace and application must already exist.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jenkins-deployer
+  namespace: devops
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jenkins-deployer
+  namespace: devops
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [aui-devops]
+    verbs: [get, list, watch, patch]
+  # Kubernetes cannot restrict create by resourceNames.
+  - apiGroups: ['']
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: ['']
+    resources: [configmaps]
+    resourceNames: [aui-devops-user-file]
+    verbs: [get, patch]
+  - apiGroups: ['']
+    resources: [pods]
+    # kubectl exec fetches the target Pod before opening the exec stream.
+    verbs: [get, list]
+  # Dynamic Pod names prevent resourceNames scoping for verification.
+  - apiGroups: ['']
+    resources: [pods/exec]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jenkins-deployer
+  namespace: devops
+subjects:
+  - kind: ServiceAccount
+    name: jenkins-deployer
+    namespace: devops
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jenkins-deployer
