@@ -88,8 +88,8 @@ EOF
 k patch deployment/aui-devops --type=strategic --patch-file="$INJECTION_TMP/mount.json" >/dev/null 2>&1 || fail
 generation=$(k get deployment/aui-devops -o jsonpath='{.metadata.generation}' 2>/dev/null) || fail
 k rollout status deployment/aui-devops --timeout=180s >/dev/null 2>&1 || fail
-pods=$(k get pods -l "app.kubernetes.io/name=aui-devops,aui.devops/file-injection-run=$run_id" --field-selector=status.phase=Running -o jsonpath='{range .items[?(@.metadata.deletionTimestamp==null)]}{.metadata.name}{" "}{end}')
-[ -n "$pods" ] || fail
+pods=$(k get pods -l "app.kubernetes.io/name=aui-devops,aui.devops/file-injection-run=$run_id" --field-selector=status.phase=Running -o go-template='{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{" "}}{{end}}{{end}}' 2>/dev/null) || { printf '%s\n' 'Pod selection failed: unable to list application Pods for this injection run.' >&2; fail; }
+[ -n "$pods" ] || { printf '%s\n' 'Pod selection failed: no Running, non-terminating application Pods match this injection run.' >&2; fail; }
 count=0
 for pod in $pods; do
     # Python is supplied by the application image. Compare bytes via stdin;
