@@ -1,0 +1,35 @@
+# Separate metrics Service: leaves the existing Service and Jenkins flow intact.
+apiVersion: v1
+kind: Service
+metadata:
+  name: aui-devops-metrics
+  namespace: devops
+  labels:
+    app.kubernetes.io/name: aui-devops-metrics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: aui-devops
+  ports:
+    - name: http-metrics
+      port: 8000
+      targetPort: http
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: aui-devops
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  namespaceSelector:
+    matchNames: [devops]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aui-devops-metrics
+  endpoints:
+    - port: http-metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s

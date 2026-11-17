@@ -1,0 +1,82 @@
+# kube-prometheus-stack 93.3.1; release monitoring, namespace monitoring.
+alertmanager:
+  enabled: false # No notification receiver required for this metrics lab.
+kubeEtcd:
+  enabled: false # Avoid configuring privileged etcd client certificates.
+kubeControllerManager:
+  enabled: false # Minikube commonly binds these metrics to control-plane loopback.
+kubeScheduler:
+  enabled: false
+kubeProxy:
+  enabled: false # Not required for application/node/pod resource monitoring.
+defaultRules:
+  rules:
+    alertmanager: false
+    etcd: false
+    kubeControllerManager: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeProxy: false
+grafana:
+  enabled: true
+  admin:
+    existingSecret: monitoring-grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+  service:
+    type: ClusterIP
+  ingress:
+    enabled: false
+  persistence:
+    enabled: false # Dashboards provisioned by chart; local edits are disposable.
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {cpu: 300m, memory: 256Mi}
+  sidecar:
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {cpu: 100m, memory: 128Mi}
+prometheus:
+  service:
+    type: ClusterIP
+  ingress:
+    enabled: false
+  prometheusSpec:
+    replicas: 1
+    scrapeInterval: 30s
+    evaluationInterval: 30s
+    retention: 6h
+    retentionSize: 512MB # Blocks only; WAL/head require extra space.
+    resources:
+      requests: {cpu: 100m, memory: 384Mi}
+      limits: {cpu: 750m, memory: 1Gi}
+    storageSpec:
+      emptyDir:
+        sizeLimit: 2Gi # Ephemeral, no PVC or storage provisioner required.
+    serviceMonitorSelector:
+      matchLabels:
+        release: monitoring
+    serviceMonitorNamespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: monitoring
+prometheusOperator:
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 300m, memory: 256Mi}
+  prometheusConfigReloader:
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {cpu: 100m, memory: 64Mi}
+  admissionWebhooks:
+    patch:
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {cpu: 100m, memory: 64Mi}
+kube-state-metrics:
+  resources:
+    requests: {cpu: 25m, memory: 64Mi}
+    limits: {cpu: 200m, memory: 256Mi}
+prometheus-node-exporter:
+  resources:
+    requests: {cpu: 25m, memory: 32Mi}
+    limits: {cpu: 200m, memory: 128Mi}
